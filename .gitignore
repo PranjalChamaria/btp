@@ -1,0 +1,20 @@
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.env
+.venv
+# Ray / Flower
+raytmp/
+tmp/
+flwr_dir/
+# VS Code
+.vscode/
+# Data or checkpoints
+data/
+logs/
+outputs/
