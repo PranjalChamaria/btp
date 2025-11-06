@@ -3,80 +3,163 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from flwr_datasets import FederatedDataset
-from flwr_datasets.partitioner import IidPartitioner
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from torchvision.transforms import Compose, Normalize, ToTensor
+from medmnist import DermaMNIST
+import numpy as np
 
 
 class Net(nn.Module):
-    """Model (simple CNN adapted from 'PyTorch: A 60 Minute Blitz')"""
+    """Model (CNN adapted for DermaMNIST)"""
 
     def __init__(self):
         super(Net, self).__init__()
-        self.conv1 = nn.Conv2d(3, 6, 5)
+        # First conv layer
+        self.conv1 = nn.Conv2d(3, 32, kernel_size=3, padding=1)  # Added padding
+        self.bn1 = nn.BatchNorm2d(32)
+        # Second conv layer
+        self.conv2 = nn.Conv2d(32, 64, kernel_size=3, padding=1)  # Added padding
+        self.bn2 = nn.BatchNorm2d(64)
+        # Third conv layer
+        self.conv3 = nn.Conv2d(64, 64, kernel_size=3, padding=1)  # Added padding
+        self.bn3 = nn.BatchNorm2d(64)
+        
         self.pool = nn.MaxPool2d(2, 2)
-        self.conv2 = nn.Conv2d(6, 16, 5)
-        self.fc1 = nn.Linear(16 * 5 * 5, 120)
-        self.fc2 = nn.Linear(120, 84)
-        self.fc3 = nn.Linear(84, 10)
+        self.dropout = nn.Dropout(0.25)
+        
+        # Calculate the correct size for the fully connected layer
+        # DermaMNIST images are 28x28x3
+        # After 3 conv layers with padding and 2 max poolings:
+        # 28 -> 14 -> 7
+        # So final feature map will be 7x7x64
+        self.fc1 = nn.Linear(64 * 7 * 7, 128)
+        self.fc2 = nn.Linear(128, 7)  # 7 classes in DermaMNIST
 
     def forward(self, x):
-        x = self.pool(F.relu(self.conv1(x)))
-        x = self.pool(F.relu(self.conv2(x)))
-        x = x.view(-1, 16 * 5 * 5)
+        # First conv block
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = F.relu(x)
+        x = self.pool(x)
+        
+        # Second conv block
+        x = self.conv2(x)
+        x = self.bn2(x)
+        x = F.relu(x)
+        x = self.pool(x)
+        
+        # Third conv block
+        x = self.conv3(x)
+        x = self.bn3(x)
+        x = F.relu(x)
+        
+        x = self.dropout(x)
+        # Flatten the feature maps
+        x = x.view(-1, 64 * 7 * 7)
+        
+        # Fully connected layers
         x = F.relu(self.fc1(x))
-        x = F.relu(self.fc2(x))
-        return self.fc3(x)
+        x = self.dropout(x)
+        x = self.fc2(x)
+        return x
 
 
-fds = None  # Cache FederatedDataset
+pytorch_transforms = Compose([
+    ToTensor(),
+    Normalize(mean=[.5], std=[.5])
+])
 
-pytorch_transforms = Compose([ToTensor(), Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
-
-
-def apply_transforms(batch):
-    """Apply transforms to the partition from FederatedDataset."""
-    batch["img"] = [pytorch_transforms(img) for img in batch["img"]]
-    return batch
-
+train_dataset = None
+test_dataset = None
 
 def load_data(partition_id: int, num_partitions: int):
-    """Load partition CIFAR10 data."""
-    # Only initialize `FederatedDataset` once
-    global fds
-    if fds is None:
-        partitioner = IidPartitioner(num_partitions=num_partitions)
-        fds = FederatedDataset(
-            dataset="uoft-cs/cifar10",
-            partitioners={"train": partitioner},
-        )
-    partition = fds.load_partition(partition_id)
-    # Divide data on each node: 80% train, 20% test
-    partition_train_test = partition.train_test_split(test_size=0.2, seed=42)
-    # Construct dataloaders
-    partition_train_test = partition_train_test.with_transform(apply_transforms)
-    trainloader = DataLoader(partition_train_test["train"], batch_size=32, shuffle=True)
-    testloader = DataLoader(partition_train_test["test"], batch_size=32)
+    """Load partition DermaMNIST data."""
+    global train_dataset, test_dataset
+    
+    # Only initialize datasets once
+    if train_dataset is None:
+        data_flag = 'dermamnist'
+        download = True
+        train_dataset = DermaMNIST(split='train', download=download, transform=pytorch_transforms)
+        test_dataset = DermaMNIST(split='test', download=download, transform=pytorch_transforms)
+
+    # Calculate partition size and indices
+    n_train = len(train_dataset)
+    partition_size = n_train // num_partitions
+    partition_start = partition_id * partition_size
+    partition_end = partition_start + partition_size
+
+    # Create partition indices
+    indices = list(range(n_train))
+    np.random.shuffle(indices)
+    partition_indices = indices[partition_start:partition_end]
+
+    # Create partition subset
+    train_partition = Subset(train_dataset, partition_indices)
+    
+    # Split partition into train/test (80/20)
+    train_size = int(0.8 * len(partition_indices))
+    train_indices = partition_indices[:train_size]
+    test_indices = partition_indices[train_size:]
+    
+    train_subset = Subset(train_dataset, train_indices)
+    test_subset = Subset(train_dataset, test_indices)
+
+    # Create data loaders with GPU optimizations
+    trainloader = DataLoader(
+        train_subset,
+        batch_size=32,
+        shuffle=True,
+        num_workers=4,
+        pin_memory=True,
+        persistent_workers=True
+    )
+    
+    testloader = DataLoader(
+        test_subset,
+        batch_size=32,
+        shuffle=False,
+        num_workers=4,
+        pin_memory=True,
+        persistent_workers=True
+    )
+
     return trainloader, testloader
 
 
 def train(net, trainloader, epochs, lr, device):
     """Train the model on the training set."""
-    net.to(device)  # move model to GPU if available
+    torch.backends.cudnn.benchmark = True  # Enable cuDNN auto-tuner
+    
+    net.to(device)
     criterion = torch.nn.CrossEntropyLoss().to(device)
     optimizer = torch.optim.Adam(net.parameters(), lr=lr)
+    scaler = torch.amp.GradScaler('cuda' if torch.cuda.is_available() else 'cpu')
+    
     net.train()
     running_loss = 0.0
+    
     for _ in range(epochs):
-        for batch in trainloader:
-            images = batch["img"].to(device)
-            labels = batch["label"].to(device)
-            optimizer.zero_grad()
-            loss = criterion(net(images), labels)
-            loss.backward()
-            optimizer.step()
+        for images, labels in trainloader:  # Changed from batch["img"] to direct unpacking
+            images = images.to(device, non_blocking=True)
+            labels = labels.squeeze().long().to(device, non_blocking=True)
+            
+            optimizer.zero_grad(set_to_none=True)
+            
+            with torch.amp.autocast(device_type='cuda' if torch.cuda.is_available() else 'cpu'):
+                outputs = net(images)
+                loss = criterion(outputs, labels)
+            
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            
             running_loss += loss.item()
+            
+            # Clear cache periodically
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                
     avg_trainloss = running_loss / len(trainloader)
     return avg_trainloss
 
@@ -84,15 +167,18 @@ def train(net, trainloader, epochs, lr, device):
 def test(net, testloader, device):
     """Validate the model on the test set."""
     net.to(device)
-    criterion = torch.nn.CrossEntropyLoss()
-    correct, loss = 0, 0.0
-    with torch.no_grad():
-        for batch in testloader:
-            images = batch["img"].to(device)
-            labels = batch["label"].to(device)
+    criterion = torch.nn.CrossEntropyLoss().to(device)
+    correct, total_loss = 0, 0.0
+    
+    with torch.no_grad(), torch.amp.autocast(device_type='cuda' if torch.cuda.is_available() else 'cpu'):
+        for images, labels in testloader:  # Changed from batch["img"] to direct unpacking
+            images = images.to(device, non_blocking=True)
+            labels = labels.squeeze().long().to(device, non_blocking=True)
+            
             outputs = net(images)
-            loss += criterion(outputs, labels).item()
+            total_loss += criterion(outputs, labels).item()
             correct += (torch.max(outputs.data, 1)[1] == labels).sum().item()
+    
     accuracy = correct / len(testloader.dataset)
-    loss = loss / len(testloader)
-    return loss, accuracy
+    avg_loss = total_loss / len(testloader)
+    return avg_loss, accuracy
